@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDF Editor v0.1</title>
+  <style>
+    :root { color-scheme: light; font-family: Arial, sans-serif; }
+    body { margin: 0; background: #f5f7fb; color: #1f2937; }
+    .app { max-width: 1400px; margin: 0 auto; padding: 24px; }
+    .card { background: #fff; border-radius: 12px; box-shadow: 0 8px 24px rgba(15,23,42,.08); padding: 20px; margin-bottom: 20px; }
+    .layout { display: grid; grid-template-columns: 320px 1fr; gap: 20px; }
+    .toolbar { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
+    button { border: 0; border-radius: 10px; padding: 10px 16px; background: #2563eb; color: white; cursor: pointer; font: inherit; }
+    button.secondary { background: #475569; }
+    button:disabled { opacity: .6; cursor: not-allowed; }
+    input[type="file"], textarea, select { width: 100%; box-sizing: border-box; margin-top: 8px; border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px; font: inherit; }
+    textarea { min-height: 120px; resize: vertical; }
+    .preview-wrap { position: relative; display: inline-block; max-width: 100%; }
+    .preview-image { max-width: 100%; display: block; border-radius: 10px; border: 1px solid #dbeafe; }
+    .overlay { position: absolute; inset: 0; }
+    .span-box { position: absolute; border: 1px solid transparent; background: transparent; cursor: pointer; overflow: hidden; }
+    .span-box:hover { border-color: rgba(37,99,235,.4); background: rgba(37,99,235,.06); }
+    .span-box.active { border-color: #2563eb; background: rgba(37,99,235,.10); z-index: 2; }
+    .span-box.edited { border-color: #f59e0b; background: #fff; z-index: 1; }
+    .span-box.edited.active { border-color: #dc2626; background: #fff; z-index: 2; }
+    .span-label { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: flex; align-items: center; color: #1e3a5f; font-size: 10px; line-height: 1; white-space: nowrap; overflow: hidden; pointer-events: none; padding: 0 2px; box-sizing: border-box; }
+    .span-list { max-height: 65vh; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
+    .span-item { border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px; cursor: pointer; }
+    .span-item.active { border-color: #2563eb; background: #eff6ff; }
+    .span-item.edited { border-left: 3px solid #f59e0b; }
+    .muted { color: #64748b; font-size: 14px; }
+    .warning { color: #b45309; margin-top: 8px; font-size: 14px; }
+    .error { color: #b91c1c; margin-top: 10px; }
+    .empty { padding: 24px; border: 1px dashed #cbd5e1; border-radius: 10px; color: #64748b; text-align: center; }
+    .loader { display: inline-block; width: 16px; height: 16px; border: 2px solid #fff; border-top-color: transparent; border-radius: 50%; animation: spin .6s linear infinite; margin-right: 8px; vertical-align: middle; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @media (max-width: 960px) { .layout { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="card">
+      <h1>PDF Editor v0.1</h1>
+      <p class="muted">Upload a PDF, edit extracted text spans, rebuild, and download the result.</p>
+      <input id="pdfFile" type="file" accept="application/pdf,.pdf" />
+      <div class="toolbar">
+        <button id="uploadBtn">Upload &amp; Extract</button>
+        <button id="rebuildBtn" disabled>Rebuild PDF</button>
+        <button id="downloadBtn" class="secondary" disabled>Download PDF</button>
+      </div>
+      <div id="status" class="muted"></div>
+      <div id="error" class="error"></div>
+    </div>
+
+    <div class="layout">
+      <div class="card">
+        <label for="pageSelect"><strong>Page</strong></label>
+        <select id="pageSelect" disabled></select>
+        <div id="spanList" class="span-list" style="margin-top:16px"></div>
+      </div>
+
+      <div class="card">
+        <div id="previewContainer"></div>
+        <div id="editorPanel" style="margin-top:16px;display:none">
+          <h3>Edit text</h3>
+          <div id="selectedMeta" class="muted"></div>
+          <div id="fitWarning" class="warning"></div>
+          <textarea id="textEditor"></textarea>
+          <div class="toolbar">
+            <button id="saveTextBtn">Save Text</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+/* ---- state ---- */
+const state = {
+  jobId: null,
+  pages: [],
+  pageIndex: 0,
+  selectedSpanId: null,
+  editedTexts: {},   // spanId -> newText
+  downloadUrl: null,
+  fitWarnings: {},
+};
+
+/* ---- DOM refs ---- */
+const $ = (id) => document.getElementById(id);
+const pdfFile        = $('pdfFile');
+const uploadBtn      = $('uploadBtn');
+const rebuildBtn     = $('rebuildBtn');
+const downloadBtn    = $('downloadBtn');
+const pageSelect     = $('pageSelect');
+const spanList       = $('spanList');
+const previewContainer = $('previewContainer');
+const editorPanel    = $('editorPanel');
+const selectedMeta   = $('selectedMeta');
+const fitWarning     = $('fitWarning');
+const textEditor     = $('textEditor');
+const saveTextBtn    = $('saveTextBtn');
+const statusEl       = $('status');
+const errorEl        = $('error');
+
+/* ---- helpers ---- */
+function setStatus(msg) { statusEl.textContent = msg || ''; }
+function setError(msg)  { errorEl.textContent  = msg || ''; }
+function currentPage()  { return state.pages[state.pageIndex] || null; }
+function getSpanText(s) { return state.editedTexts[s.id] ?? s.text; }
+function getSelectedSpan() {
+  const p = currentPage();
+  return p ? p.spans.find(s => s.id === state.selectedSpanId) || null : null;
+}
+function escapeHtml(v) {
+  return v.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+          .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+function collectEdits() {
+  return Object.entries(state.editedTexts).map(([id, text]) => ({ id, text }));
+}
+
+function normalizeRotation(page) {
+  const rotation = page.rotation || 0;
+  return ((rotation % 360) + 360) % 360;
+}
+
+function transformBBoxForPreview(page, bbox) {
+  const [x0, y0, x1, y1] = bbox;
+  const rotation = normalizeRotation(page);
+  const rotatedWidth = page.width;
+  const rotatedHeight = page.height;
+  const unrotatedWidth = rotation === 90 || rotation === 270 ? rotatedHeight : rotatedWidth;
+  const unrotatedHeight = rotation === 90 || rotation === 270 ? rotatedWidth : rotatedHeight;
+  const points = [
+    [x0, y0],
+    [x1, y0],
+    [x1, y1],
+    [x0, y1],
+  ].map(([x, y]) => {
+    if (rotation === 90) return [unrotatedHeight - y, x];
+    if (rotation === 180) return [unrotatedWidth - x, unrotatedHeight - y];
+    if (rotation === 270) return [y, unrotatedWidth - x];
+    return [x, y];
+  });
+
+  const xs = points.map(([x]) => x);
+  const ys = points.map(([, y]) => y);
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
+
+function hasEditedValue(span, text) {
+  return text !== (span.text || '');
+}
+
+async function updateFitWarning(span, text) {
+  if (!state.jobId || !span || !hasEditedValue(span, text)) {
+    fitWarning.textContent = '';
+    return;
+  }
+
+  try {
+    const res = await fetch('/api/pdf/job/' + state.jobId + '/fit-check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: span.id, text }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || 'Fit check failed.');
+    state.fitWarnings[span.id] = data;
+    fitWarning.textContent = data.fits
+      ? ''
+      : 'Edited text is longer than the original span. It will be auto-shrunk during rebuild and may still appear tight.';
+  } catch {
+    fitWarning.textContent = '';
+  }
+}
+
+/* ---- render ---- */
+function renderPageOptions() {
+  pageSelect.innerHTML = '';
+  state.pages.forEach((page, i) => {
+    const o = document.createElement('option');
+    o.value = String(i);
+    o.textContent = 'Page ' + page.page;
+    pageSelect.appendChild(o);
+  });
+  pageSelect.disabled = state.pages.length === 0;
+  pageSelect.value = String(state.pageIndex);
+}
+
+function renderSpanList() {
+  const page = currentPage();
+  spanList.innerHTML = '';
+  if (!page) { spanList.innerHTML = '<div class="empty">No extracted spans yet.</div>'; return; }
+
+  page.spans.forEach(span => {
+    const d = document.createElement('div');
+    const isEdited = span.id in state.editedTexts;
+    d.className = 'span-item' + (state.selectedSpanId === span.id ? ' active' : '') + (isEdited ? ' edited' : '');
+    d.innerHTML = '<strong>' + span.id + '</strong>' + (isEdited ? ' <em style="color:#f59e0b">edited</em>' : '') +
+                  '<div>' + escapeHtml(getSpanText(span)) + '</div>';
+    d.onclick = () => selectSpan(span.id);
+    spanList.appendChild(d);
+  });
+}
+
+/* Cached preview state so we don't reload the image on every render */
+let _previewCache = { pageIndex: -1, imgLoaded: false };
+
+function buildOverlay(page, img) {
+  const ov = document.createElement('div');
+  ov.className = 'overlay';
+  const sx = img.clientWidth  / page.width;
+  const sy = img.clientHeight / page.height;
+
+  page.spans.forEach(span => {
+    const isEdited = span.id in state.editedTexts;
+    const isActive = state.selectedSpanId === span.id;
+    const previewBbox = transformBBoxForPreview(page, span.bbox);
+    const box = document.createElement('div');
+    box.className = 'span-box' + (isActive ? ' active' : '') + (isEdited ? ' edited' : '');
+    box.style.left   = (previewBbox[0] * sx) + 'px';
+    box.style.top    = (previewBbox[1] * sy) + 'px';
+    box.style.width  = Math.max((previewBbox[2] - previewBbox[0]) * sx, 6) + 'px';
+    box.style.height = Math.max((previewBbox[3] - previewBbox[1]) * sy, 6) + 'px';
+    box.title = getSpanText(span);
+
+    /* Only show a text label for edited spans (covers original text with white bg) */
+    if (isEdited) {
+      const label = document.createElement('div');
+      label.className = 'span-label';
+      label.style.fontSize = Math.max(Math.min((span.bbox[3] - span.bbox[1]) * sy * 0.85, 16), 7) + 'px';
+      label.textContent = getSpanText(span);
+      box.appendChild(label);
+    }
+
+    box.onclick = () => selectSpan(span.id);
+    ov.appendChild(box);
+  });
+  return ov;
+}
+
+function refreshOverlay() {
+  const wrap = previewContainer.querySelector('.preview-wrap');
+  const img  = wrap?.querySelector('.preview-image');
+  const page = currentPage();
+  if (!wrap || !img || !page || !_previewCache.imgLoaded) return;
+  const old = wrap.querySelector('.overlay');
+  if (old) old.remove();
+  wrap.appendChild(buildOverlay(page, img));
+}
+
+function renderPreview() {
+  const page = currentPage();
+  if (!page) { previewContainer.innerHTML = '<div class="empty">Upload a PDF to see a preview.</div>'; _previewCache = { pageIndex: -1, imgLoaded: false }; return; }
+
+  /* If same page, just rebuild the overlay without reloading the image */
+  if (_previewCache.pageIndex === state.pageIndex && _previewCache.imgLoaded) {
+    refreshOverlay();
+    return;
+  }
+
+  previewContainer.innerHTML = '';
+  _previewCache = { pageIndex: state.pageIndex, imgLoaded: false };
+
+  const wrap = document.createElement('div');
+  wrap.className = 'preview-wrap';
+  const img = document.createElement('img');
+  img.className = 'preview-image';
+  img.src = page.preview_url;
+  img.alt = 'Page ' + page.page;
+
+  img.onload = () => {
+    _previewCache.imgLoaded = true;
+    const old = wrap.querySelector('.overlay');
+    if (old) old.remove();
+    wrap.appendChild(buildOverlay(page, img));
+  };
+
+  wrap.appendChild(img);
+  previewContainer.appendChild(wrap);
+}
+
+function renderEditor() {
+  const span = getSelectedSpan();
+  if (!span) { editorPanel.style.display = 'none'; return; }
+  editorPanel.style.display = 'block';
+  selectedMeta.textContent = 'ID: ' + span.id + ' | Font: ' + span.font + ' | Size: ' + span.size;
+  const value = getSpanText(span);
+  textEditor.value = value;
+  fitWarning.textContent = '';
+  updateFitWarning(span, value);
+}
+
+function renderAll() {
+  renderPageOptions();
+  renderSpanList();
+  renderPreview();
+  renderEditor();
+  rebuildBtn.disabled  = !state.jobId;
+  downloadBtn.disabled = !state.downloadUrl;
+}
+
+function selectSpan(id) {
+  state.selectedSpanId = id;
+  renderAll();
+}
+
+/* ---- actions ---- */
+async function uploadPdf() {
+  setError('');
+  const file = pdfFile.files[0];
+  if (!file) { setError('Select a PDF first.'); return; }
+  if (!file.name.toLowerCase().endsWith('.pdf')) { setError('Only PDF files are supported.'); return; }
+
+  const fd = new FormData();
+  fd.append('file', file);
+  setStatus('Uploading and extracting PDF…');
+  uploadBtn.disabled = true;
+
+  try {
+    const res = await fetch('/api/pdf/extract', { method: 'POST', body: fd });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || 'Extraction failed.');
+
+    state.jobId = data.job_id;
+    state.pages = data.pages;
+    state.pageIndex = 0;
+    state.selectedSpanId = data.pages[0]?.spans[0]?.id || null;
+    state.editedTexts = {};
+    state.downloadUrl = null;
+    state.fitWarnings = {};
+    setStatus('Loaded ' + data.meta.page_count + ' page(s).');
+    renderAll();
+  } catch (e) {
+    setError(e.message || 'Upload failed.');
+    setStatus('');
+  } finally {
+    uploadBtn.disabled = false;
+  }
+}
+
+async function rebuildPdf() {
+  if (!state.jobId) { setError('Upload a PDF first.'); return; }
+  setError('');
+  setStatus('Rebuilding PDF…');
+  rebuildBtn.disabled = true;
+
+  try {
+    const res = await fetch('/api/pdf/job/' + state.jobId + '/rebuild', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ edits: collectEdits() }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || 'Rebuild failed.');
+    state.downloadUrl = data.download_url;
+    setStatus('Rebuild complete. Download is ready.');
+    renderAll();
+  } catch (e) {
+    setError(e.message || 'Rebuild failed.');
+    setStatus('');
+  } finally {
+    rebuildBtn.disabled = false;
+  }
+}
+
+function saveSelectedText() {
+  const span = getSelectedSpan();
+  if (!span) return;
+  state.editedTexts[span.id] = textEditor.value;
+  setStatus('Saved local edit for ' + span.id + '.');
+  renderAll();
+}
+
+function downloadPdf() {
+  if (!state.downloadUrl) return;
+  window.open(state.downloadUrl, '_blank');
+}
+
+/* ---- events ---- */
+pageSelect.addEventListener('change', e => {
+  state.pageIndex = Number(e.target.value);
+  state.selectedSpanId = currentPage()?.spans[0]?.id || null;
+  renderAll();
+});
+uploadBtn.addEventListener('click', uploadPdf);
+rebuildBtn.addEventListener('click', rebuildPdf);
+downloadBtn.addEventListener('click', downloadPdf);
+saveTextBtn.addEventListener('click', saveSelectedText);
+textEditor.addEventListener('input', () => {
+  const span = getSelectedSpan();
+  if (!span) return;
+  updateFitWarning(span, textEditor.value);
+});
+
+renderAll();
+</script>
+</body>
+</html>
